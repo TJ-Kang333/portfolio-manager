@@ -117,7 +117,7 @@ input[type="checkbox"]{width:15px;height:15px;cursor:pointer;}
 <body>
 <div class="layout">
 <aside class="sidebar">
-  <div class="sidebar-logo"><span>PORT</span>FOLIO<div style="font-size:9px;font-weight:400;letter-spacing:0;color:var(--text3);margin-top:2px;white-space:nowrap;" title="이 앱 화면의 버전 — 업데이트가 반영됐는지 확인용">버전 2026-11-30 수집알림·미분류집계</div></div>
+  <div class="sidebar-logo"><span>PORT</span>FOLIO<div style="font-size:9px;font-weight:400;letter-spacing:0;color:var(--text3);margin-top:2px;white-space:nowrap;" title="이 앱 화면의 버전 — 업데이트가 반영됐는지 확인용">버전 2026-11-30 말일집계수정</div></div>
   <nav class="nav">
     <div class="nav-item active" onclick="showPage('dashboard')">
       <svg class="nav-icon" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5"><rect x="1" y="1" width="6" height="6" rx="1.5"/><rect x="9" y="1" width="6" height="6" rx="1.5"/><rect x="1" y="9" width="6" height="6" rx="1.5"/><rect x="9" y="9" width="6" height="6" rx="1.5"/></svg>
@@ -5851,29 +5851,30 @@ function renderLedger() {
 // ── 요약 탭 ──────────────────────────────────────────────────
 let _lBarCh = null, _lPieCh = null;
 
+// 요약 기간 → { from, to }(Date, 그날 0시) + { fromStr, toStr }('YYYY-MM-DD').
+// 거래 날짜는 'YYYY-MM-DD' 문자열이라 반드시 문자열로 비교할 것: new Date('2026-11-30') 은 UTC 0시(= 한국 오전 9시)라
+// 그날 0시(현지)로 만든 to 보다 커서, 예전엔 매달 말일(지난 달 말일, 12/31 포함) 거래가 요약에서 통째로 빠졌음.
 function ledgerPeriodRange() {
   const period = document.getElementById('l-period')?.value || 'month';
   const now = new Date();
   const y = now.getFullYear(), m = now.getMonth();
-  if (period === 'month') {
-    return { from: new Date(y,m,1), to: new Date(y,m+1,0) };
-  } else if (period === 'last') {
-    return { from: new Date(y,m-1,1), to: new Date(y,m,0) };
-  } else if (period === 'year') {
-    return { from: new Date(y,0,1), to: new Date(y,11,31) };
-  }
-  return { from: new Date(2000,0,1), to: new Date(2099,11,31) };
+  let from, to;
+  if (period === 'month')      { from = new Date(y,m,1);   to = new Date(y,m+1,0); }
+  else if (period === 'last')  { from = new Date(y,m-1,1); to = new Date(y,m,0); }
+  else if (period === 'year')  { from = new Date(y,0,1);   to = new Date(y,11,31); }
+  else                         { from = new Date(2000,0,1); to = new Date(2099,11,31); }
+  const ymd = d => `${d.getFullYear()}-${String(d.getMonth()+1).padStart(2,'0')}-${String(d.getDate()).padStart(2,'0')}`;
+  return { from, to, fromStr: ymd(from), toStr: ymd(to) };
 }
 
 function renderLedgerSummary() {
   recalcAllBalances();
   const ld = ledger();
-  const { from, to } = ledgerPeriodRange();
+  const { fromStr, toStr } = ledgerPeriodRange();
   const acctFilter = document.getElementById('l-acct-filter')?.value || '';
 
   const txns = ld.txns.filter(t => {
-    const d = new Date(t.date);
-    if (d < from || d > to) return false;
+    if (!t.date || t.date < fromStr || t.date > toStr) return false;
     if (acctFilter && t.acctId !== acctFilter && t.toAcctId !== acctFilter) return false;
     return true;
   });
@@ -6129,9 +6130,11 @@ function settleAllPersonal() {
   if (!confirm(`미정산 ${unsettled.length}건, 총 ${total.toLocaleString()}원을 전부 정산 완료로 표시할까요?\n(실제로 채워 넣은 뒤에 눌러주세요)`)) return;
   const today = new Date().toISOString().slice(0, 10);
   unsettled.forEach(t => { t.settled = true; t.settledDate = today; });
+  offerLinkPersonalSettle(total);
   save();
   renderPersonalSettlement();
   try { renderNetWorth(); } catch (e) {}
+  try { renderLedgerSummary(); } catch (e) {}
 }
 
 // 정산할 항목을 골라서 합계를 보고, 고른 것만 정산 완료 처리. 선택 상태는 화면이 다시
@@ -6167,24 +6170,37 @@ function settleSelectedPersonal() {
   const today = new Date().toISOString().slice(0, 10);
   sel.forEach(t => { t.settled = true; t.settledDate = today; _persSel.delete(t.id); });
 
-  // 정산으로 채워 넣은 돈이 가계부에 "입금"(수입)으로 들어와 있으면 수입 합계에서 빼도록 연결.
-  // 금액이 합계와 정확히 같은 최근 입금 중 가장 최근 것을 후보로 보여주고 물어본다.
-  const ld = ledger();
-  const cutoff = new Date(Date.now() - 60 * 86400000).toISOString().slice(0, 10);
-  const cand = ld.txns
-    .filter(t => t.type === 'income' && !t.settleIn && t.amount === total && t.date >= cutoff)
-    .sort((a, b) => b.date.localeCompare(a.date))[0];
-  if (cand) {
-    const acc = ld.accounts.find(a => a.id === cand.acctId)?.name || '-';
-    if (confirm(`${cand.date} ${acc}에 들어온 입금 ${total.toLocaleString()}원${cand.memo ? ` (${cand.memo})` : ''}을\n이번 정산 입금으로 연결해서 수입 합계에서 뺄까요?`)) {
-      cand.settleIn = true; cand.catId = settleCatId('income');
-    }
-  }
+  offerLinkPersonalSettle(total);
   save();
   renderPersonalSettlement();
   try { renderNetWorth(); } catch (e) {}
   try { renderLedgerSummary(); } catch (e) {}
-  if (!cand) alert('같은 금액의 입금 거래를 못 찾았어요.\n입금이 가계부에 들어온 뒤, 그 거래의 "수정"에서 "개인용도 정산 입금"을 체크해주세요.');
+}
+
+// 개인용도로 쓴 돈을 채워 넣은 거래를 「정산」으로 연결 (정산 받을 돈의 offerLinkSettleOut 과 같은 방식).
+//  · 내 은행 계좌에서 나간 출금(지출) → 정산 출금(settleOut): 지출 합계에서 제외, 카테고리 「정산」
+//    (개인용도 결제가 지출 집계에서 빠지는 것처럼, 그걸 메우려고 보낸 돈도 지출로 세지 않음 — 예전엔 「미분류」 지출로 남았음)
+//  · 공금 계좌로 들어온 입금(수입) → 정산 입금(settleIn): 수입 합계에서 제외, 카테고리 「정산」
+//  금액이 정산 합계와 같은 최근 60일 거래 중 가장 최근 것을 각각 찾아 묻는다(이체 한 건이 출금·입금 둘로 들어온 경우 둘 다).
+function offerLinkPersonalSettle(total) {
+  if (!(total > 0)) return;
+  const ld = ledger();
+  const cutoff = new Date(Date.now() - 60 * 86400000).toISOString().slice(0, 10);
+  const acctName = t => ld.accounts.find(a => a.id === t.acctId)?.name || '-';
+  const latest = arr => arr.sort((a, b) => b.date.localeCompare(a.date))[0];
+  const out = latest(ld.txns.filter(t => t.type === 'expense' && !t.settleOut && t.amount === total && t.date >= cutoff &&
+    (ld.accounts.find(a => a.id === t.acctId) || {}).type === 'bank'));
+  const inc = latest(ld.txns.filter(t => t.type === 'income' && !t.settleIn && t.amount === total && t.date >= cutoff));
+  if (!out && !inc) {
+    alert('같은 금액의 출금·입금 거래를 못 찾았어요.\n채워 넣은 이체가 가계부에 들어온 뒤, 그 거래의 "수정"에서 "정산 출금"(내 계좌에서 나간 돈) 또는 "개인용도 정산 입금"(공금 계좌로 들어온 돈)을 체크해주세요.');
+    return;
+  }
+  if (out && confirm(`${out.date} ${acctName(out)}에서 나간 출금 ${total.toLocaleString()}원${out.memo ? ` (${out.memo})` : ''}을\n이번 개인용도 정산으로 연결할까요? (카테고리 「정산」, 지출 합계에서 제외)`)) {
+    out.settleOut = true; out.catId = settleCatId('expense');
+  }
+  if (inc && confirm(`${inc.date} ${acctName(inc)}에 들어온 입금 ${total.toLocaleString()}원${inc.memo ? ` (${inc.memo})` : ''}을\n이번 개인용도 정산 입금으로 연결할까요? (카테고리 「정산」, 수입 합계에서 제외)`)) {
+    inc.settleIn = true; inc.catId = settleCatId('income');
+  }
 }
 
 // 개인용도 정산 / 정산 받을 돈 카드 접기·펴기 (항목이 많아지면 아래 내용을 보기 힘들어서). 기기별로 기억.
@@ -6578,7 +6594,7 @@ function offerLinkSettleOut(total) {
       (ld.accounts.find(a => a.id === t.acctId) || {}).type === 'bank')
     .sort((a, b) => b.date.localeCompare(a.date))[0];
   if (!cand) {
-    alert('같은 금액의 은행 출금 거래를 못 찾았어요.\n정산금을 보낸 출금이 가계부에 들어온 뒤, 그 거래의 "수정"에서 "정산 받을 돈 지급 출금"을 체크해주세요.');
+    alert('같은 금액의 은행 출금 거래를 못 찾았어요.\n정산금을 보낸 출금이 가계부에 들어온 뒤, 그 거래의 "수정"에서 "정산 출금"을 체크해주세요.');
     return;
   }
   const acc = ld.accounts.find(a => a.id === cand.acctId)?.name || '-';
@@ -6738,12 +6754,11 @@ function showCatDetail(catId, period) {
   const cat = uncatType ? { id: catId, name: '카테고리 없음/불일치', type: uncatType, color: '#9CA3AF' } : ld.categories.find(c => c.id === catId);
   if (!cat) return;
 
-  const { from, to } = ledgerPeriodRange();
+  const { fromStr, toStr } = ledgerPeriodRange();
   const acctF = document.getElementById('l-acct-filter')?.value || '';
   const txns = ld.txns
     .filter(t => {
-      const d = new Date(t.date);
-      if (d < from || d > to) return false;
+      if (!t.date || t.date < fromStr || t.date > toStr) return false;
       if (t.settleIn || t.settleOut) return false;   // 정산 입금/출금은 카테고리 집계와 같게 제외
       if (uncatType) return t.type === uncatType && !_hasCatOfType(ld, t, uncatType) && (!acctF || t.acctId === acctF);
       return t.catId === catId;
@@ -7662,7 +7677,7 @@ function renderLedgerTxnList() {
           <td style="font-family:var(--mono);font-size:11px;white-space:nowrap;">${t.date}</td>
           <td><span class="tag" style="background:${t.type==='income'?'var(--pos-bg)':t.type==='expense'?'var(--neg-bg)':t.type==='personal'?'#FDE8D0':'var(--surface2)'};color:${typeColor[t.type]}">${typeLabel[t.type]||t.type}</span></td>
           <td style="font-size:12px;">${cat ? `<span style="display:inline-flex;align-items:center;gap:4px;"><span style="width:6px;height:6px;border-radius:50%;background:${cat.color};"></span>${cat.name}</span>` : '-'}</td>
-          <td style="font-size:12px;color:var(--text2);">${t.memo||''} ${t.imported?'<span class="tag">가져오기</span>':''} ${t.settleIn?'<span class="tag" title="개인용도 정산으로 들어온 입금 — 수입 합계에서 제외">정산 입금</span>':''} ${t.settleOut?'<span class="tag" title="정산 받을 돈을 공금 계좌에서 내 계좌로 보낸 출금 — 지출 합계에서 제외">정산 출금</span>':''} ${t.gross!=null?`<span class="tag" title="결제금액 ${t.gross.toLocaleString()}원 − 인센티브 ${(t.incentive||0).toLocaleString()}원">인센티브 차감</span>`:''}</td>
+          <td style="font-size:12px;color:var(--text2);">${t.memo||''} ${t.imported?'<span class="tag">가져오기</span>':''} ${t.settleIn?'<span class="tag" title="개인용도 정산으로 들어온 입금 — 수입 합계에서 제외">정산 입금</span>':''} ${t.settleOut?'<span class="tag" title="정산하려고 보낸 출금(정산 받을 돈 지급 / 개인용도 채워 넣기) — 지출 합계에서 제외">정산 출금</span>':''} ${t.gross!=null?`<span class="tag" title="결제금액 ${t.gross.toLocaleString()}원 − 인센티브 ${(t.incentive||0).toLocaleString()}원">인센티브 차감</span>`:''}</td>
           <td style="font-size:12px;">${txAcc?.name||'-'}${toAcc?' → '+toAcc.name:''}${t.toPfAcctNo?' → 📈 '+((S.accounts.find(a=>a.acctNo===t.toPfAcctNo)||{}).nickname||(S.accounts.find(a=>a.acctNo===t.toPfAcctNo)||{}).name||t.toPfAcctNo):''}</td>
           <td class="r" style="font-family:var(--mono);font-size:12px;">${fAmt(t)}</td>
           ${balCell}
@@ -7803,7 +7818,7 @@ function editLedgerTxn(id) {
           <label style="font-size:12px;cursor:pointer;"><input type="checkbox" id="et-settlein" ${t.settleIn?'checked':''} onchange="onEditSettleFlag('income', this.checked)" style="width:auto;margin-right:6px;" />개인용도 정산 입금 (잔액엔 반영, 수입 합계에서는 제외)</label>
         </div>
         <div id="et-settleout-wrap" style="width:100%;${t.type==='expense'?'':'display:none;'}">
-          <label style="font-size:12px;cursor:pointer;"><input type="checkbox" id="et-settleout" ${t.settleOut?'checked':''} onchange="onEditSettleFlag('expense', this.checked)" style="width:auto;margin-right:6px;" />정산 받을 돈 지급 출금 (잔액엔 반영, 지출 합계에서는 제외)</label>
+          <label style="font-size:12px;cursor:pointer;"><input type="checkbox" id="et-settleout" ${t.settleOut?'checked':''} onchange="onEditSettleFlag('expense', this.checked)" style="width:auto;margin-right:6px;" />정산 출금 — 정산 받을 돈 지급 / 개인용도 채워 넣기 (잔액엔 반영, 지출 합계에서는 제외)</label>
         </div>
       </div>
       <div id="et-expr-preview" style="font-size:11px;color:#1D6FC4;margin-top:4px;min-height:16px;"></div>
