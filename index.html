@@ -117,7 +117,7 @@ input[type="checkbox"]{width:15px;height:15px;cursor:pointer;}
 <body>
 <div class="layout">
 <aside class="sidebar">
-  <div class="sidebar-logo"><span>PORT</span>FOLIO<div style="font-size:9px;font-weight:400;letter-spacing:0;color:var(--text3);margin-top:2px;white-space:nowrap;" title="이 앱 화면의 버전 — 업데이트가 반영됐는지 확인용">버전 2026-11-30 말일집계수정</div></div>
+  <div class="sidebar-logo"><span>PORT</span>FOLIO<div style="font-size:9px;font-weight:400;letter-spacing:0;color:var(--text3);margin-top:2px;white-space:nowrap;" title="이 앱 화면의 버전 — 업데이트가 반영됐는지 확인용">버전 2026-12-05 종목직접입력</div></div>
   <nav class="nav">
     <div class="nav-item active" onclick="showPage('dashboard')">
       <svg class="nav-icon" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5"><rect x="1" y="1" width="6" height="6" rx="1.5"/><rect x="9" y="1" width="6" height="6" rx="1.5"/><rect x="1" y="9" width="6" height="6" rx="1.5"/><rect x="9" y="9" width="6" height="6" rx="1.5"/></svg>
@@ -341,6 +341,35 @@ input[type="checkbox"]{width:15px;height:15px;cursor:pointer;}
     <div id="csv-paste-actions" style="margin-top:8px;display:none;gap:8px;">
       <button class="btn btn-primary btn-sm" onclick="parseAndRender()">분석</button>
       <button class="btn btn-sm" onclick="document.getElementById('csv-paste').value='';document.getElementById('csv-paste').style.display='none';document.getElementById('csv-paste-actions').style.display='none';">취소</button>
+    </div>
+  </div>
+
+  <!-- 종목 직접 입력 (파일·표가 없는 계좌용) -->
+  <div class="card" style="margin-bottom:14px;" id="me-card">
+    <div class="card-head" style="flex-wrap:wrap;gap:6px;">
+      <span class="card-title">✏ 종목 직접 입력</span>
+      <span style="font-size:11px;color:var(--text3);">CSV·홈페이지 표가 없는 계좌용 — 수량 × 현재가로 평가금액 자동 계산</span>
+    </div>
+    <div style="display:flex;gap:10px;flex-wrap:wrap;align-items:flex-end;margin-bottom:10px;">
+      <div class="fg" style="min-width:200px;flex:1;"><label>계좌 <a href="#" onclick="showPage('assets');return false;" style="font-weight:400;color:#1D6FC4;text-decoration:none;">(새 계좌는 자산군 설정 → 계좌 관리에서 추가)</a></label>
+        <select id="me-acct" onchange="renderManualEntry()"></select></div>
+      <div class="fg" style="width:160px;"><label>적용 월</label><input type="month" id="me-month" /></div>
+      <button class="btn" onclick="meLoadPrev()" title="이 계좌의 가장 최근 잔고를 불러와서 수량만 고칠 수 있어요">↺ 지난 잔고 불러오기</button>
+    </div>
+    <datalist id="me-ticker-pool"></datalist>
+    <div style="overflow-x:auto;">
+      <table style="min-width:560px;">
+        <thead><tr><th>종목명</th><th class="r" style="width:110px;">수량</th><th class="r" style="width:130px;">현재가</th><th class="r" style="width:150px;">평가금액</th><th style="width:36px;"></th></tr></thead>
+        <tbody id="me-rows"></tbody>
+      </table>
+    </div>
+    <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap;margin-top:10px;">
+      <button class="btn-sm" onclick="meAddRow()">+ 줄 추가</button>
+      <span id="me-total" style="margin-left:auto;font-size:12px;color:var(--text2);"></span>
+    </div>
+    <div style="margin-top:12px;display:flex;gap:8px;align-items:center;flex-wrap:wrap;">
+      <button class="btn btn-primary" onclick="meToStep2()">다음 → 자산군 확인·적용</button>
+      <span style="font-size:11px;color:var(--text3);">평가금액은 수량 × 현재가로 자동 계산돼요(직접 고칠 수도 있어요). 수량·현재가도 같이 저장돼서 다음 달엔 「↺ 지난 잔고 불러오기」로 수량만 고치면 돼요.</span>
     </div>
   </div>
 
@@ -2161,7 +2190,7 @@ function showPage(name) {
   if(name==='history')   renderHistory();
   if(name==='assets')    renderAssets();
   if(name==='portfolios') renderPortfolios();
-  if(name==='import')    renderImportPage();
+  if(name==='import')    { renderImportPage(); try { renderManualEntry(); } catch (e) {} }
   if(name==='crypto')    renderCryptoPage();
   if(name==='sync')      initAnthropicKeyInput();
   if(name==='ledger')    renderLedger();
@@ -3390,6 +3419,110 @@ function parseCSVLine(line) {
   res.push(cur.trim()); return res;
 }
 
+// 같은 계좌의 이전 기록과 같은 종목이면 그 이름·키를 그대로 쓰기 위한 표 (띄어쓰기 차이 무시)
+const _importSquash = t => String(t || '').replace(/\s+/g, '');
+function _importKnownTickers(acctNo) {
+  const known = new Map();
+  sortedMonths().forEach(mo => {
+    Object.entries((S.months[mo] || {})[acctNo] || {}).forEach(([k, it]) => {
+      if (k === MANUAL_MONTH_KEY || !it) return;
+      known.set(_importSquash(it.name || k), { key: k, name: it.name || k });
+    });
+  });
+  collectAllTickers().forEach(t => { if (!known.has(_importSquash(t))) known.set(_importSquash(t), { key: t, name: t }); });
+  return known;
+}
+
+// ── 종목 직접 입력 ───────────────────────────────────────────
+// 줄: {name, qty, price, bal, balEdited}. 평가금액은 수량×현재가 자동(직접 고치면 그 값 유지).
+// 「다음」을 누르면 다른 가져오기와 같은 STEP 2·3(자산군 확인·예수금·이 달 잔고에 적용)으로 넘어간다.
+let _meRows = [];
+const _meNum = v => { const n = parseFloat(String(v ?? '').replace(/[^0-9.\-]/g, '')); return isNaN(n) ? 0 : n; };
+function renderManualEntry() {
+  const sel = document.getElementById('me-acct'); if (!sel) return;
+  const prev = sel.value;
+  sel.innerHTML = S.accounts.length
+    ? S.accounts.map(a => `<option value="${a.acctNo}">${a.name}${a.nickname ? ' (' + a.nickname + ')' : ''} · ${a.acctNo}</option>`).join('')
+    : '<option value="">계좌가 없어요 — 자산군 설정에서 먼저 추가하세요</option>';
+  if (prev && [...sel.options].some(o => o.value === prev)) sel.value = prev;
+  const mEl = document.getElementById('me-month');
+  if (mEl && !mEl.value) { const d = new Date(); mEl.value = d.getFullYear() + '-' + String(d.getMonth() + 1).padStart(2, '0'); }
+  const dl = document.getElementById('me-ticker-pool');
+  if (dl) dl.innerHTML = collectAllTickers().map(t => `<option value="${String(t).replace(/"/g, '&quot;')}"></option>`).join('');
+  if (!_meRows.length) _meRows = [{ name: '', qty: '', price: '', bal: '', balEdited: false }];
+  const esc = v => String(v ?? '').replace(/"/g, '&quot;');
+  document.getElementById('me-rows').innerHTML = _meRows.map((r, i) => `<tr>
+    <td><input type="text" list="me-ticker-pool" value="${esc(r.name)}" placeholder="종목명" oninput="meSet(${i},'name',this.value)" style="width:100%;min-width:180px;font-size:12px;" /></td>
+    <td class="r"><input type="text" inputmode="decimal" value="${esc(r.qty)}" placeholder="0" oninput="meSet(${i},'qty',this.value)" style="width:100px;text-align:right;font-family:var(--mono);font-size:12px;" /></td>
+    <td class="r"><input type="text" inputmode="decimal" value="${esc(r.price)}" placeholder="0" oninput="meSet(${i},'price',this.value)" style="width:120px;text-align:right;font-family:var(--mono);font-size:12px;" /></td>
+    <td class="r"><input type="text" inputmode="numeric" id="me-bal-${i}" value="${esc(r.bal)}" placeholder="자동" oninput="meSet(${i},'bal',this.value)" style="width:140px;text-align:right;font-family:var(--mono);font-size:12px;${r.balEdited ? '' : 'color:var(--text2);'}" /></td>
+    <td><button class="btn-sm" onclick="meDelRow(${i})" title="줄 삭제">×</button></td>
+  </tr>`).join('');
+  meUpdateTotal();
+}
+function meSet(i, field, v) {
+  const r = _meRows[i]; if (!r) return;
+  r[field] = v;
+  if (field === 'bal') r.balEdited = String(v).trim() !== '';
+  if (field !== 'bal' && !r.balEdited) {
+    const q = _meNum(r.qty), p = _meNum(r.price);
+    r.bal = q > 0 && p > 0 ? Math.round(q * p).toLocaleString() : '';
+    const el = document.getElementById('me-bal-' + i);
+    if (el) { el.value = r.bal; el.style.color = 'var(--text2)'; }
+  } else if (field === 'bal') {
+    const el = document.getElementById('me-bal-' + i); if (el) el.style.color = r.balEdited ? '' : 'var(--text2)';
+  }
+  meUpdateTotal();
+}
+function meUpdateTotal() {
+  const rows = _meRows.filter(r => String(r.name).trim() && _meNum(r.bal) > 0);
+  const tot = rows.reduce((s, r) => s + _meNum(r.bal), 0);
+  const el = document.getElementById('me-total');
+  if (el) el.innerHTML = `종목 ${rows.length}개 · 합계 <b style="font-family:var(--mono);color:var(--text);">${Math.round(tot).toLocaleString()}원</b>`;
+}
+function meAddRow() { _meRows.push({ name: '', qty: '', price: '', bal: '', balEdited: false }); renderManualEntry(); }
+function meDelRow(i) { _meRows.splice(i, 1); renderManualEntry(); }
+// 이 계좌의 가장 최근(적용 월 이하) 잔고를 불러와서 수량·현재가만 고치면 되게
+function meLoadPrev() {
+  const acctNo = document.getElementById('me-acct')?.value; if (!acctNo) { alert('계좌를 고르세요'); return; }
+  const upto = document.getElementById('me-month')?.value || '9999-12';
+  const mo = sortedMonths().filter(m => m <= upto && Object.keys((S.months[m] || {})[acctNo] || {}).some(k => k !== MANUAL_MONTH_KEY && k !== '미래에셋증권현금성자산')).slice(-1)[0];
+  if (!mo) { alert('이 계좌에 저장된 종목 잔고가 없어요. 직접 입력해 주세요.'); return; }
+  if (_meRows.some(r => String(r.name).trim()) && !confirm(`입력 중인 내용을 지우고 ${mo} 잔고를 불러올까요?`)) return;
+  _meRows = Object.entries(S.months[mo][acctNo]).filter(([k, it]) => it && k !== MANUAL_MONTH_KEY && k !== '미래에셋증권현금성자산').map(([k, it]) => {
+    const auto = it.qty > 0 && it.currentPrice > 0 && Math.abs(Math.round(it.qty * it.currentPrice) - (it.balance || 0)) <= 1;
+    return { name: it.name || k, qty: it.qty ? String(it.qty) : '', price: it.currentPrice ? String(it.currentPrice) : '',
+             bal: (it.balance || 0).toLocaleString(), balEdited: !auto };
+  });
+  renderManualEntry();
+  const msg = document.getElementById('me-total'); if (msg) msg.insertAdjacentHTML('afterbegin', `<span style="color:var(--pos);margin-right:8px;">✓ ${mo} 잔고를 불러왔어요</span>`);
+}
+function meToStep2() {
+  const acctNo = document.getElementById('me-acct')?.value;
+  const month = document.getElementById('me-month')?.value;
+  if (!acctNo) { alert('계좌를 고르세요 (새 계좌는 자산군 설정 → 계좌 관리에서 추가)'); return; }
+  if (!month) { alert('적용 월을 고르세요'); return; }
+  const rows = _meRows.filter(r => String(r.name).trim());
+  const bad = rows.filter(r => !(_meNum(r.bal) > 0));
+  if (!rows.length) { alert('종목을 입력하세요'); return; }
+  if (bad.length) { alert(`평가금액이 없는 종목이 있어요: ${bad.map(r => r.name).join(', ')}\n수량과 현재가를 넣거나 평가금액을 직접 입력하세요.`); return; }
+  const known = _importKnownTickers(acctNo);
+  const grouped = new Map();
+  rows.forEach(r => {
+    const name = String(r.name).trim();
+    const hit = known.get(_importSquash(name));
+    const key = hit ? hit.key : name;
+    const g = grouped.get(key) || { acctNo, ticker: key, name: hit ? hit.name : name, balance: 0, qty: 0, avgPrice: 0, currentPrice: 0 };
+    g.balance += Math.round(_meNum(r.bal)); g.qty += _meNum(r.qty);
+    if (_meNum(r.price) > 0) g.currentPrice = _meNum(r.price);
+    grouped.set(key, g);
+  });
+  _parsed = [...grouped.values()];
+  const im = document.getElementById('import-month'); if (im) im.value = month;
+  renderStep2();
+  setTimeout(() => document.getElementById('import-step2')?.scrollIntoView({ behavior: 'smooth', block: 'start' }), 50);
+}
+
 // ── 증권사 홈페이지 표 복사·붙여넣기 (탭 구분) ─────────────────
 // 예: 미래에셋 홈페이지 「상품보유현황」 표를 드래그해 복사 → 붙여넣기
 //   [010-3123-0173-0]
@@ -3421,16 +3554,7 @@ function _tryWebTablePaste(raw) {
     acctNo = normalizeAcctNo(def);
   }
 
-  // 같은 계좌의 이전 기록과 같은 종목이면 그 이름·키를 그대로 (띄어쓰기 차이 무시)
-  const squash = t => String(t || '').replace(/\s+/g, '');
-  const known = new Map();
-  sortedMonths().forEach(mo => {
-    Object.entries((S.months[mo] || {})[acctNo] || {}).forEach(([k, it]) => {
-      if (k === MANUAL_MONTH_KEY || !it) return;
-      known.set(squash(it.name || k), { key: k, name: it.name || k });
-    });
-  });
-  collectAllTickers().forEach(t => { if (!known.has(squash(t))) known.set(squash(t), { key: t, name: t }); });
+  const known = _importKnownTickers(acctNo), squash = _importSquash;
 
   const holdings = [];
   let pending = ''; // 셀 안 줄바꿈으로 종목명이 다음 줄로 넘어온 경우
