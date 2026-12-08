@@ -67,6 +67,61 @@ function fetchStockPricesKRW(tickerList) {
   return out;
 }
 
+// ── 종목명 → 종목코드 ────────────────────────────────────────
+//  홈페이지 표 붙여넣기·직접 입력으로 넣은 종목은 이름으로 저장돼서 시세를 조회할 수 없다 → 이름으로 코드를 찾아준다.
+//  ① 네이버 금융 ETF 전체 목록(6시간 캐시)에서 이름이 같은 것  ② 없으면 네이버 종목 검색 자동완성에서 이름이 같은 것.
+//  (두 API 모두 공개·키 불필요. 응답 형태가 바뀌면 못 찾을 뿐 오류는 내지 않음 — 앱에서 코드를 직접 넣을 수 있음)
+//  doGet ?action=stock_codes&names=KODEX 200|TIGER 미국S&P500   (이름 구분자는 |)
+function _normStockName(s) { return String(s || '').toUpperCase().replace(/[\s()·.\-_&]/g, ''); }
+function _etfNameMap() {
+  const cache = CacheService.getScriptCache();
+  const hit = cache.get('etf_name_map_v1');
+  if (hit) { try { return JSON.parse(hit); } catch (e) {} }
+  const map = {};
+  try {
+    const res = UrlFetchApp.fetch('https://finance.naver.com/api/sise/etfItemList.nhn', { muteHttpExceptions: true,
+      headers: { 'User-Agent': 'Mozilla/5.0', 'Referer': 'https://finance.naver.com/' } });
+    let txt = res.getContentText();
+    if (!/[가-힣]/.test(txt)) txt = res.getContentText('EUC-KR');
+    const json = JSON.parse(txt);
+    const list = (json && json.result && json.result.etfItemList) || [];
+    list.forEach(it => { if (it && it.itemcode && it.itemname) map[_normStockName(it.itemname)] = String(it.itemcode); });
+  } catch (e) {}
+  try { const str = JSON.stringify(map); if (Object.keys(map).length && str.length < 95000) cache.put('etf_name_map_v1', str, 21600); } catch (e) {}
+  return map;
+}
+function _stockCodeByAutocomplete(name) {
+  try {
+    const url = 'https://ac.stock.naver.com/ac?q=' + encodeURIComponent(name) + '&target=stock,etf';
+    const res = UrlFetchApp.fetch(url, { muteHttpExceptions: true,
+      headers: { 'User-Agent': 'Mozilla/5.0', 'Referer': 'https://finance.naver.com/' } });
+    const json = JSON.parse(res.getContentText());
+    const flat = [];
+    (function walk(x) {
+      if (Array.isArray(x)) { x.forEach(walk); return; }
+      if (x && typeof x === 'object') {
+        if (x.code && x.name) flat.push(x);
+        Object.keys(x).forEach(k => { if (x[k] && typeof x[k] === 'object') walk(x[k]); });
+      }
+    })(json);
+    const n = _normStockName(name);
+    const hit = flat.find(i => _normStockName(i.name) === n && isDomesticTicker(String(i.code)));
+    return hit ? String(hit.code) : null;
+  } catch (e) { return null; }
+}
+function stockCodesResponse(namesParam) {
+  const names = String(namesParam || '').split('|').map(s => s.trim()).filter(Boolean).slice(0, 60);
+  if (!names.length) return { ok: false, error: '종목명이 없습니다' };
+  const etf = _etfNameMap();
+  const codes = {};
+  names.forEach(nm => { const c = etf[_normStockName(nm)] || _stockCodeByAutocomplete(nm); if (c) codes[nm] = c; });
+  return { ok: true, codes, etfListSize: Object.keys(etf).length };
+}
+// 편집기 점검용
+function _testStockCodes() {
+  Logger.log(JSON.stringify(stockCodesResponse('KODEX 200|TIGER 미국S&P500|RISE KIS국고채30년Enhanced|ACE KRX금현물'), null, 2));
+}
+
 // doGet ?action=stock_prices&tickers=069500,160580,TSLA
 function stockPricesResponse(tickersParam) {
   const tickers = String(tickersParam || '').split(',').map(s => s.trim()).filter(Boolean);
