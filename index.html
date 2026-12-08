@@ -117,7 +117,7 @@ input[type="checkbox"]{width:15px;height:15px;cursor:pointer;}
 <body>
 <div class="layout">
 <aside class="sidebar">
-  <div class="sidebar-logo"><span>PORT</span>FOLIO<div style="font-size:9px;font-weight:400;letter-spacing:0;color:var(--text3);margin-top:2px;white-space:nowrap;" title="이 앱 화면의 버전 — 업데이트가 반영됐는지 확인용">버전 2026-12-05 종목직접입력</div></div>
+  <div class="sidebar-logo"><span>PORT</span>FOLIO<div style="font-size:9px;font-weight:400;letter-spacing:0;color:var(--text3);margin-top:2px;white-space:nowrap;" title="이 앱 화면의 버전 — 업데이트가 반영됐는지 확인용">버전 2026-12-08 지금시세·매매반영</div></div>
   <nav class="nav">
     <div class="nav-item active" onclick="showPage('dashboard')">
       <svg class="nav-icon" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5"><rect x="1" y="1" width="6" height="6" rx="1.5"/><rect x="9" y="1" width="6" height="6" rx="1.5"/><rect x="1" y="9" width="6" height="6" rx="1.5"/><rect x="9" y="9" width="6" height="6" rx="1.5"/></svg>
@@ -542,6 +542,7 @@ input[type="checkbox"]{width:15px;height:15px;cursor:pointer;}
       <span class="card-title">리밸런싱 그룹</span>
       <span style="font-size:11px;color:var(--text3);">그룹 안의 계좌끼리 합산 · 그룹마다 목표 비중이 따로</span>
     </div>
+    <div id="rb-overview"></div>
     <div id="pf-list" style="display:flex;flex-wrap:wrap;gap:8px;margin-bottom:12px;"></div>
     <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap;">
       <input type="text" id="new-group-name" placeholder="새 그룹 이름 (예: 연금저축)" style="flex:1;min-width:180px;" onkeydown="if(event.key==='Enter')addGroup()" />
@@ -3954,6 +3955,8 @@ function applyImport() {
     S.tickerMap['미래에셋증권현금성자산'] = cashAssetId;
   });
 
+  // 정식으로 다시 가져온 계좌는 리밸런싱 화면의 매매 임시 반영을 정리 (이제 실제 잔고가 들어왔으므로)
+  try { const _p = _mainPf(); if (_p && _p.holdAdj) acctNos.forEach(no => { delete _p.holdAdj[no]; }); } catch (e) {}
   save();
   const msg=document.getElementById('import-msg');
   msg.textContent=`✓ ${month} 잔고 적용 완료!` + (pruned ? ` (이번 CSV에 없는 이전 종목 ${pruned}개 정리)` : '');
@@ -4619,6 +4622,27 @@ function setUnitSetting(pfId, unitId, key, val) {
 }
 
 // 단위에 속한 계좌들의 최신 월 보유 종목 (종목명 기준 합산)
+// ── 종목코드 / 지금 시세 / 매매 임시 반영 ─────────────────────
+// 기존 월별 잔고(S.months)는 건드리지 않는다 — 일부 계좌만 새 달에 쓰면 대시보드·이력 월 합계가 틀어지므로.
+//  pf.tickerCodes[종목명] = '069500'          이름으로 저장된 종목의 시세 조회용 코드
+//  pf.livePrices[코드]    = { p, at }        리밸런싱 화면에서 「지금 시세로 다시 계산」으로 받은 현재가 (3일간 유효)
+//  pf.holdAdj[계좌][키]    = { name, qty, amt, price, assetId, at }   「완료 기록」 때 반영한 매매(수량/금액 변화)
+//  → 리밸런싱 화면의 현재 금액 = 기준월 잔고 + 매매 반영, 수량 × 지금 시세. 그 계좌를 정식으로 다시 가져오면 매매 반영은 정리됨.
+const LIVE_PRICE_TTL = 3 * 86400000;
+function _isTickerCode(k) {
+  const t = String(k || '').toUpperCase();
+  return (/^[0-9A-Z]{6}$/.test(t) && /\d/.test(t)) || /^[A-Z]{1,5}(\.[A-Z])?$/.test(String(k || ''));
+}
+function codeForHolding(pf, key, name) {
+  if (_isTickerCode(key)) return String(key);
+  const tc = (pf && pf.tickerCodes) || {};
+  return tc[name] || tc[String(name || '').replace(/\s+/g, '')] || null;
+}
+function _livePrice(pf, code) {
+  const lp = code && pf && pf.livePrices && pf.livePrices[code];
+  return lp && lp.p > 0 && (Date.now() - new Date(lp.at).getTime()) < LIVE_PRICE_TTL ? lp : null;
+}
+
 function unitHoldings(pf, unitId) {
   const accts = unitAccounts(pf, unitId);
   const nos = accts.map(a => a.acctNo);
@@ -4628,24 +4652,61 @@ function unitHoldings(pf, unitId) {
     const md = S.months[ms[i]] || {};
     if (nos.some(no => md[no] && Object.keys(md[no]).some(k => k !== MANUAL_MONTH_KEY))) { month = ms[i]; break; }
   }
+  const sq = t => String(t || '').replace(/\s+/g, '');
   const map = new Map();
+  const getH = name => {
+    let h = map.get(sq(name));
+    if (!h) { h = { name, keys: new Set(), balance: 0, assetId: null, price: 0, qty: 0, parts: [] }; map.set(sq(name), h); }
+    return h;
+  };
   if (month) {
     const md = S.months[month];
     nos.forEach(no => {
       const ad = md[no]; if (!ad) return;
       Object.entries(ad).forEach(([k, it]) => {
         if (!it || k === MANUAL_MONTH_KEY) return;
-        const name = String(it.name || k).trim();
-        let h = map.get(name);
-        if (!h) { h = { name, keys: new Set(), balance: 0, assetId: null, price: 0 }; map.set(name, h); }
+        const h = getH(String(it.name || k).trim());
         h.keys.add(k);
-        h.balance += Number(it.balance) || 0;
         if (!h.assetId && it.assetId) h.assetId = it.assetId;
-        if (!h.price && it.currentPrice) h.price = Number(it.currentPrice) || 0;
+        h.parts.push({ acctNo: no, key: k, q: Number(it.qty) || 0, b: Number(it.balance) || 0, p: Number(it.currentPrice) || 0, aq: 0, aa: 0, ap: 0 });
       });
     });
   }
-  return { month, accts, holdings: [...map.values()] };
+  // 매매 임시 반영
+  let adjCount = 0;
+  nos.forEach(no => {
+    Object.entries(((pf.holdAdj || {})[no]) || {}).forEach(([k, adj]) => {
+      if (!adj) return;
+      const h = getH(adj.name || k);
+      let part = h.parts.find(x => x.acctNo === no && x.key === k);
+      if (!part) { part = { acctNo: no, key: k, q: 0, b: 0, p: 0, aq: 0, aa: 0, ap: 0 }; h.parts.push(part); h.keys.add(k); }
+      part.aq += Number(adj.qty) || 0; part.aa += Number(adj.amt) || 0; if (adj.price > 0) part.ap = adj.price;
+      if (!h.assetId && adj.assetId) h.assetId = adj.assetId;
+      adjCount++;
+    });
+  });
+  // 금액 계산: 지금 시세가 있으면 (기준 수량 + 매매 수량) × 지금 시세, 없으면 기준 금액 + 매매분
+  let liveAt = null, liveCnt = 0;
+  map.forEach(h => {
+    let code = null;
+    h.parts.forEach(pt => { code = code || codeForHolding(pf, pt.key, h.name); });
+    h.code = code;
+    const lp = _livePrice(pf, code);
+    h.balance = 0; h.qty = 0; h.price = 0;
+    h.parts.forEach(pt => {
+      const q = pt.q + pt.aq;
+      const unitP = lp ? lp.p : (pt.p || pt.ap);
+      let bal;
+      if (lp && q > 0) bal = q * lp.p;
+      else if (pt.aq && unitP) bal = pt.b + pt.aq * unitP + pt.aa;
+      else bal = pt.b + pt.aa;
+      h.balance += Math.max(0, bal); h.qty += q;
+      if (!h.price && unitP) h.price = unitP;
+    });
+    if (lp && h.qty > 0) { h.live = lp.at; liveCnt++; if (!liveAt || lp.at > liveAt) liveAt = lp.at; }
+  });
+  const holdings = [...map.values()].filter(h => h.balance > 0 || h.qty > 0);
+  return { month, accts, holdings, liveAt, liveCnt, adjCount };
 }
 
 function _guessAssetId(name) {
@@ -4662,7 +4723,7 @@ function _guessAssetId(name) {
 // 계산 모델: 현재 금액 · 목표 금액 · 매매 금액 · 리밸런싱 필요 여부
 function buildRebModel(pf, unitId) {
   const st = getUnitSettings(pf, unitId);
-  const { month, accts, holdings } = unitHoldings(pf, unitId);
+  const { month, accts, holdings, liveAt, liveCnt, adjCount } = unitHoldings(pf, unitId);
   const used = new Set();
   const rows = [];
   unitTargets(pf, unitId).forEach(({ t, i }) => {
@@ -4761,7 +4822,7 @@ function buildRebModel(pf, unitId) {
   const riskTgt = rows.reduce((s, r) => s + r.target * r.risk, 0);
   const hasMix = rows.some(r => r.isMix);
 
-  const m = { pf, unitId, st, month, accts, rows, view, groups, total, extra, base, sumT, buy, sell, cashLeft, note,
+  const m = { pf, unitId, st, month, accts, rows, view, groups, total, extra, base, sumT, buy, sell, cashLeft, note, liveAt, liveCnt, adjCount, holdings,
     ref, assetsLT, riskCur, riskTgt, hasMix };
   m.signal = rebSignal(m);
   return m;
@@ -5256,8 +5317,18 @@ function renderPortfolios() {
   _rebCtx = { pfId: pf.id, unitId };
   _rebView = m.view;
 
+  const sigs = new Map(units.map(u => [u.id, u.id === unitId ? m.signal : buildRebModel(pf, u.id).signal]));
+  const needU = units.filter(u => sigs.get(u.id).state === 'need');
+  const okU = units.filter(u => sigs.get(u.id).state === 'ok');
+  const ov = document.getElementById('rb-overview');
+  if (ov) ov.innerHTML = needU.length
+    ? `<div style="padding:10px 14px;border-radius:var(--radius);background:var(--neg-bg);margin-bottom:12px;">
+        <div style="font-size:13px;font-weight:600;color:var(--neg);margin-bottom:4px;">⚠ 리밸런싱 필요 — ${needU.length}개 그룹${okU.length ? ` <span style="font-weight:400;color:var(--text2);font-size:12px;">· 양호: ${okU.map(u => _rbH(u.name)).join(', ')}</span>` : ''}</div>
+        ${needU.map(u => { const sg = sigs.get(u.id); return `<div style="font-size:12px;padding:2px 0;"><a href="#" onclick="selectPfUnit('${pf.id}','${u.id}');return false;" style="color:var(--neg);font-weight:600;text-decoration:none;">${_rbH(u.name)} →</a> <span style="color:var(--text2);">${_rbH(sg.reasons[0]?.text || '')}${sg.reasons.length > 1 ? ` 외 ${sg.reasons.length - 1}건` : ''}</span></div>`; }).join('')}
+      </div>`
+    : `<div style="padding:8px 14px;border-radius:var(--radius);background:var(--pos-bg);color:var(--pos);font-size:12px;margin-bottom:12px;">✓ 모든 그룹이 리밸런싱 기준 안에 있어요${units.length - okU.length ? ` <span style="color:var(--text3);">(목표가 없는 그룹 ${units.length - okU.length}개 제외)</span>` : ''}</div>`;
   list.innerHTML = units.map(u => {
-    const sig = u.id === unitId ? m.signal : buildRebModel(pf, u.id).signal;
+    const sig = sigs.get(u.id);
     return `<div class="preset-chip ${u.id === unitId ? 'active' : ''}" onclick="selectPfUnit('${pf.id}','${u.id}')">
       ${_sigDot(sig)}<span>${_rbH(u.name)}</span>
       <span style="font-size:10px;opacity:.7;">${unitAccounts(pf, u.id).length}계좌</span>
@@ -5422,7 +5493,8 @@ function renderRebUnit(pf, unit, m) {
 
   <div class="card" style="margin-bottom:14px;">
     <div style="display:flex;align-items:center;gap:14px;flex-wrap:wrap;padding:12px 14px;background:var(--surface2);border-radius:var(--radius);margin-bottom:12px;font-size:12px;color:var(--text2);">
-      <div>기준월 <b style="color:var(--text);">${m.month || '-'}</b></div>
+      <div>기준월 <b style="color:var(--text);">${m.month || '-'}</b>${m.liveAt ? ` <span style="color:#1D6FC4;" title="수량 × 지금 시세로 계산한 종목 ${m.liveCnt}개">· 시세 ${new Date(m.liveAt).toLocaleString('ko-KR', { month: 'numeric', day: 'numeric', hour: '2-digit', minute: '2-digit' })}</span>` : ''}${m.adjCount ? ` <span style="color:#8B5CF6;" title="완료 기록 때 반영한 매매. 이 계좌를 다시 가져오면 정리돼요">· 매매 반영 ${m.adjCount}건 <a href="#" onclick="rebClearAdj();return false;" style="color:var(--text3);">지우기</a></span>` : ''}</div>
+      <button class="btn-sm" onclick="rebRefreshPrices()" style="color:#1D6FC4;border-color:#1D6FC4;" title="이 그룹 종목을 수량 × 지금 시세로 다시 계산 (월별 기록은 그대로)">⟳ 지금 시세로 다시 계산</button>
       <div>현재 총액 <b style="font-family:var(--mono);color:var(--text);">${_rbWon(m.total)}원</b></div>
       <div style="display:flex;align-items:center;gap:6px;">
         <label>추가 입금</label>
@@ -5432,6 +5504,7 @@ function renderRebUnit(pf, unit, m) {
       <div>→ 기준 총액 <b id="rb-base" style="font-family:var(--mono);color:var(--text);">${_rbWon(m.base)}원</b></div>
       <div id="rb-sum" style="margin-left:auto;">${_sumHtml(m)}</div>
     </div>
+    <div id="rb-price-msg" style="font-size:12px;margin:-4px 0 10px;"></div>
 
     <div style="display:flex;align-items:center;gap:14px;flex-wrap:wrap;margin-bottom:12px;font-size:12px;color:var(--text2);">
       <label style="display:flex;align-items:center;gap:6px;white-space:nowrap;">매매 방식
@@ -5632,14 +5705,151 @@ function rebFillCurrent() {
   save(); renderPortfolios();
 }
 
+// 이 그룹 종목을 수량 × 지금 시세로 다시 계산 — 이름으로 저장된 종목은 서버에서 종목코드를 찾아 기억해 둔다
+async function rebRefreshPrices() {
+  const [pf, unitId] = _rebPfUnit(); if (!pf) return;
+  const msg = document.getElementById('rb-price-msg');
+  const say = h => { const el = document.getElementById('rb-price-msg'); if (el) el.innerHTML = h; };
+  if (!GAS_URL) { say('<span style="color:var(--neg);">Sheets 연동 URL을 먼저 설정하세요.</span>'); return; }
+  const { holdings } = unitHoldings(pf, unitId);
+  const withQty = holdings.filter(h => h.qty > 0);
+  const amountOnly = holdings.filter(h => !(h.qty > 0)).map(h => h.name);
+  if (!withQty.length) { say('<span style="color:var(--text3);">수량이 저장된 종목이 없어서 시세로 계산할 수 없어요. 홈페이지 표 붙여넣기나 종목 직접 입력으로 수량을 넣어 주세요.</span>'); return; }
+  say('⏳ 시세 조회 중...');
+  try {
+    if (!pf.tickerCodes) pf.tickerCodes = {};
+    const need = withQty.filter(h => !h.code).map(h => h.name);
+    if (need.length) {
+      const r = await gasRequest(GAS_URL + '?action=stock_codes&names=' + encodeURIComponent(need.join('|')));
+      if (r && r.ok) Object.entries(r.codes || {}).forEach(([n, c]) => { pf.tickerCodes[n] = c; });
+    }
+    const pairs = withQty.map(h => ({ h, code: h.code || pf.tickerCodes[h.name] || null }));
+    const codes = [...new Set(pairs.map(x => x.code).filter(Boolean))];
+    let prices = {};
+    if (codes.length) {
+      const r2 = await gasRequest(GAS_URL + '?action=stock_prices&tickers=' + encodeURIComponent(codes.join(',')));
+      if (!r2 || !r2.ok) throw new Error((r2 && r2.error) || '시세 응답 오류');
+      prices = r2.prices || {};
+    }
+    if (!pf.livePrices) pf.livePrices = {};
+    const now = new Date().toISOString();
+    Object.entries(prices).forEach(([c, p]) => { if (p > 0) pf.livePrices[c] = { p, at: now }; });
+    save(); renderPortfolios();
+    const ok = pairs.filter(x => x.code && prices[x.code] > 0).length;
+    const noCode = pairs.filter(x => !x.code).map(x => x.h.name);
+    const noPrice = pairs.filter(x => x.code && !(prices[x.code] > 0)).map(x => `${x.h.name}(${x.code})`);
+    let html = `<span style="color:var(--pos);">✓ ${ok}개 종목을 지금 시세로 다시 계산했어요.</span>`;
+    if (noPrice.length) html += `<div style="color:#B05A1A;">시세 조회 실패: ${noPrice.map(_rbH).join(', ')}</div>`;
+    if (amountOnly.length) html += `<div style="color:var(--text3);">수량이 없어 기존 금액 그대로: ${amountOnly.map(_rbH).join(', ')}</div>`;
+    if (noCode.length) html += `<div style="margin-top:4px;color:#B05A1A;">종목코드를 못 찾았어요 — 코드를 넣으면 다음부터 자동으로 조회돼요:</div>` + noCode.map((n, i) => `
+      <div style="display:flex;gap:6px;align-items:center;margin-top:3px;">
+        <span style="min-width:160px;">${_rbH(n)}</span>
+        <input type="text" id="rb-code-${i}" data-name="${_rbH(n)}" placeholder="예: 069500" style="width:100px;font-family:var(--mono);font-size:12px;padding:3px 6px;" />
+        <a href="https://search.naver.com/search.naver?query=${encodeURIComponent(n + ' 종목코드')}" target="_blank" style="font-size:11px;color:#1D6FC4;">코드 찾기 ↗</a>
+      </div>`).join('') + `<button class="btn-sm" style="margin-top:6px;" onclick="rebSaveCodes(${noCode.length})">코드 저장 후 다시 계산</button>`;
+    say(html);
+  } catch (e) {
+    say(`<span style="color:var(--neg);">✕ 시세 조회 실패: ${_rbH(e.message)}</span>`);
+  }
+}
+function rebSaveCodes(n) {
+  const [pf] = _rebPfUnit(); if (!pf) return;
+  if (!pf.tickerCodes) pf.tickerCodes = {};
+  let cnt = 0;
+  for (let i = 0; i < n; i++) {
+    const el = document.getElementById('rb-code-' + i); if (!el) continue;
+    const code = el.value.trim().toUpperCase();
+    if (code) { pf.tickerCodes[el.dataset.name] = code; cnt++; }
+  }
+  if (!cnt) { alert('종목코드를 입력하세요'); return; }
+  save(); rebRefreshPrices();
+}
+function rebClearAdj() {
+  const [pf, unitId] = _rebPfUnit(); if (!pf || !pf.holdAdj) return;
+  if (!confirm('이 그룹 계좌에 임시로 반영한 매매를 지울까요?\n(월별 잔고 기록은 원래 그대로예요)')) return;
+  unitAccounts(pf, unitId).forEach(a => { delete pf.holdAdj[a.acctNo]; });
+  save(); renderPortfolios();
+}
+
+// 리밸런싱 완료 기록 — 계산된 매매를 종목별 수량(또는 금액) 변화로 보여주고, 확인·수정한 만큼 잔고에 임시 반영
 function rebMarkDone() {
   const [pf, unitId] = _rebPfUnit(); if (!pf) return;
   const m = buildRebModel(pf, unitId);
-  const today = _todayStr();
-  if (!confirm(`오늘(${today}) 리밸런싱을 마쳤다고 기록할까요?\n지금 목표 비중이 기준으로 저장되고, 주기 기준은 오늘부터 다시 셉니다.`)) return;
+  const accts = m.accts;
+  const trades = m.view.filter(r => Math.abs(r.trade) >= 1);
+  const hByName = new Map(m.holdings.map(h => [String(h.name).replace(/\s+/g, ''), h]));
+  const acctOpts = sel => accts.map(a => `<option value="${a.acctNo}" ${a.acctNo === sel ? 'selected' : ''}>${_rbH(a.name)}</option>`).join('');
+  window._rebDoneRows = trades.map(r => {
+    const h = hByName.get(String(r.name).replace(/\s+/g, ''));
+    const main = h && h.parts.length ? h.parts.slice().sort((x, y) => (y.b + y.aa) - (x.b + x.aa))[0] : null;
+    const price = r.price || (h && h.price) || 0;
+    const sellAll = r.trade < 0 && !(r.target > 0) && h && h.qty > 0;
+    const dq = price > 0 ? (sellAll ? -h.qty : Math.trunc(r.trade / price)) : 0;
+    return { name: r.name, assetId: r.assetId, price, trade: r.trade, acctNo: main ? main.acctNo : (accts[0] && accts[0].acctNo), key: main ? main.key : r.name, dq, da: price > 0 ? 0 : Math.round(r.trade) };
+  });
+  const rows = window._rebDoneRows;
+  const overlay = document.createElement('div');
+  overlay.id = '_rebDoneOverlay';
+  overlay.style.cssText = 'position:fixed;top:0;left:0;right:0;bottom:0;background:rgba(0,0,0,0.5);z-index:9999;display:flex;align-items:center;justify-content:center;padding:16px;';
+  overlay.onclick = e => { if (e.target === overlay) overlay.remove(); };
+  overlay.innerHTML = `
+    <div style="background:var(--surface);border-radius:var(--radius-lg);padding:20px 22px;max-width:720px;width:100%;max-height:90vh;overflow-y:auto;" onclick="event.stopPropagation()">
+      <div style="font-size:16px;font-weight:600;margin-bottom:4px;">✓ 리밸런싱 완료 기록</div>
+      <div style="font-size:12px;color:var(--text2);margin-bottom:12px;">지금 목표 비중을 기준으로 저장하고, 주기 기준은 오늘부터 다시 세요.
+        ${rows.length ? '실제로 사고판 <b>수량</b>을 확인·수정하면 잔고에 임시로 반영돼서 다시 가져오지 않아도 화면이 맞춰져요(+ 매수 / − 매도).' : ''}</div>
+      ${rows.length ? `<div style="overflow-x:auto;"><table style="min-width:600px;font-size:12px;">
+        <thead><tr><th style="width:24px;"><input type="checkbox" id="rd-all" checked onchange="document.querySelectorAll('.rd-chk').forEach(c=>c.checked=this.checked)"></th><th>종목</th>${accts.length > 1 ? '<th>계좌</th>' : ''}<th class="r">계산된 매매</th><th class="r">수량 변화</th><th class="r">현재가</th></tr></thead>
+        <tbody>${rows.map((r, i) => `<tr>
+          <td><input type="checkbox" class="rd-chk" id="rd-chk-${i}" checked></td>
+          <td>${_rbH(r.name)}</td>
+          ${accts.length > 1 ? `<td><select id="rd-acct-${i}" style="font-size:11px;padding:2px 4px;">${acctOpts(r.acctNo)}</select></td>` : ''}
+          <td class="r" style="color:${r.trade > 0 ? 'var(--pos)' : 'var(--neg)'};">${r.trade > 0 ? '+' : '−'}${_rbWon(Math.abs(r.trade))}</td>
+          <td class="r">${r.price > 0 ? `<input type="text" inputmode="decimal" id="rd-q-${i}" value="${r.dq}" style="width:80px;text-align:right;font-family:var(--mono);font-size:12px;" /> 주`
+              : `<input type="text" inputmode="numeric" id="rd-a-${i}" value="${r.da}" style="width:110px;text-align:right;font-family:var(--mono);font-size:12px;" /> 원`}</td>
+          <td class="r" style="color:var(--text3);">${r.price > 0 ? _rbWon(r.price) : '금액으로'}</td>
+        </tr>`).join('')}</tbody></table></div>
+        <div style="font-size:11px;color:var(--text3);margin-top:6px;">현재가가 없는 종목은 금액 변화로 반영해요. 예수금(현금)은 바뀌지 않아요 — 정확한 잔고는 다음에 정식으로 가져오면 맞춰져요.</div>` : ''}
+      <div style="margin-top:14px;display:flex;gap:8px;justify-content:flex-end;flex-wrap:wrap;">
+        <button class="btn" onclick="document.getElementById('_rebDoneOverlay').remove()">취소</button>
+        ${rows.length ? `<button class="btn" onclick="rebDoneApply(false)">기록만</button>` : ''}
+        <button class="btn btn-primary" onclick="rebDoneApply(${rows.length ? 'true' : 'false'})">${rows.length ? '수량 반영하고 기록' : '기록'}</button>
+      </div>
+    </div>`;
+  document.body.appendChild(overlay);
+}
+function rebDoneApply(withQty) {
+  const [pf, unitId] = _rebPfUnit(); if (!pf) return;
+  const m = buildRebModel(pf, unitId);
+  const rows = window._rebDoneRows || [];
+  let applied = 0;
+  if (withQty) {
+    if (!pf.holdAdj) pf.holdAdj = {};
+    const now = new Date().toISOString();
+    rows.forEach((r, i) => {
+      if (!document.getElementById('rd-chk-' + i)?.checked) return;
+      const acctNo = document.getElementById('rd-acct-' + i)?.value || r.acctNo; if (!acctNo) return;
+      const qEl = document.getElementById('rd-q-' + i), aEl = document.getElementById('rd-a-' + i);
+      const dq = qEl ? parseFloat(String(qEl.value).replace(/[^0-9.\-]/g, '')) || 0 : 0;
+      const da = aEl ? parseFloat(String(aEl.value).replace(/[^0-9.\-]/g, '')) || 0 : 0;
+      if (!dq && !da) return;
+      // 그 계좌에 이미 있는 종목이면 그 키, 아니면 종목명으로
+      const h = m.holdings.find(x => String(x.name).replace(/\s+/g, '') === String(r.name).replace(/\s+/g, ''));
+      const part = h && h.parts.find(p => p.acctNo === acctNo);
+      const key = part ? part.key : r.name;
+      const box = pf.holdAdj[acctNo] || (pf.holdAdj[acctNo] = {});
+      const cur = box[key] || { name: r.name, qty: 0, amt: 0 };
+      cur.qty = (cur.qty || 0) + dq; cur.amt = (cur.amt || 0) + da;
+      if (r.price > 0) cur.price = r.price;
+      cur.assetId = r.assetId || cur.assetId || null; cur.at = now;
+      box[key] = cur; applied++;
+    });
+  }
   getUnitSettings(pf, unitId);
-  pf.unitSettings[unitId].lastRebal = { date: today, targets: _targetSnapshot(m) };
+  pf.unitSettings[unitId].lastRebal = { date: _todayStr(), targets: _targetSnapshot(m) };
+  document.getElementById('_rebDoneOverlay')?.remove();
   save(); renderPortfolios();
+  const el = document.getElementById('rb-price-msg');
+  if (el) el.innerHTML = `<span style="color:var(--pos);">✓ 리밸런싱 완료를 기록했어요${applied ? ` · 매매 ${applied}건을 잔고에 임시 반영` : ''}.</span>`;
 }
 
 function linkUnitAccount(pfId, unitId, ai, checked) {
